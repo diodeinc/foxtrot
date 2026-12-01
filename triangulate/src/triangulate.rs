@@ -546,7 +546,7 @@ fn try_triangulate_convex(pts: &[(f64, f64)]) -> Option<Vec<[usize; 3]>> {
             && (y == 0.0 || (y.abs() > 1e-140 && y.abs() < 1e140))
     }) { return None; }
     let coord = |(x, y)| robust::Coord { x, y };
-    let first = robust::orient2d(coord(pts[0]), coord(pts[1]), coord(pts[2]));
+    let first = robust::orient2d(coord(pts[n - 1]), coord(pts[0]), coord(pts[1]));
     if first == 0.0 { return None; }
     let ccw = first > 0.0;
     let mut lex_minima = 0usize;
@@ -1246,5 +1246,37 @@ mod tests {
         splits.insert(segment(verts[0].pos, verts[1].pos)); // interior edge shared by both triangles
         face.share_splits(&splits);
         assert_eq!(face.mesh.triangles.len(), 2);
+    }
+
+    #[test]
+    fn try_triangulate_convex_rejects_concave_vertex_at_any_rotation() {
+        let dart = [(0.0, 1.0), (1.0, 0.0), (0.0, 5.0), (-1.0, 0.0)];
+        for rot in 0..dart.len() {
+            let mut ccw = dart;
+            ccw.rotate_left(rot);
+            assert!(
+                try_triangulate_convex(&ccw).is_none(),
+                "concave dart rotated by {} must fall back to CDT",
+                rot
+            );
+            let mut cw = ccw;
+            cw.reverse();
+            assert!(
+                try_triangulate_convex(&cw).is_none(),
+                "reversed concave dart rotated by {} must fall back to CDT",
+                rot
+            );
+        }
+
+        // Collinear closing turn at vertex 0 must also be rejected.
+        assert!(try_triangulate_convex(&[(1.0, 0.0), (2.0, 0.0), (1.0, 2.0), (0.0, 0.0)]).is_none());
+
+        // Strictly convex quad succeeds in both windings and picks the shorter diagonal.
+        let rect = [(0.0, 0.0), (3.0, 0.0), (2.0, 1.0), (0.0, 1.0)];
+        let tris = try_triangulate_convex(&rect).expect("convex quad should use fast path");
+        assert_eq!(tris.len(), 2);
+        let mut rect_cw = rect;
+        rect_cw.reverse();
+        assert_eq!(try_triangulate_convex(&rect_cw).unwrap().len(), 2);
     }
 }
