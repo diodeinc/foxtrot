@@ -9,6 +9,8 @@ pub enum Completion { Complete, Partial }
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     Geometry,
+    /// The face exceeded its deterministic surface refinement budget.
+    RefinementLimit,
     Unsupported,
     Panic,
     InvalidEntity,

@@ -333,6 +333,7 @@ impl Surface {
 
 impl PreparedSurface {
     #[inline] pub fn is_plane(&self) -> bool { matches!(self.surface, Surface::Plane { .. }) }
+    #[inline] pub(crate) fn is_spline(&self) -> bool { matches!(self.chart, FaceChart::Spline(_)) }
     #[inline] pub fn needs_refinement(&self) -> bool { !matches!(self.chart, FaceChart::Direct) }
 
     fn wrap_raw(surf: &NurbsSurface, r: DVec2, open: [bool; 2]) -> DVec2 {

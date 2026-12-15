@@ -467,6 +467,7 @@ fn shell(
                     _ => None,
                 };
                 let kind = match err {
+                    Error::RefinementLimit => FailureKind::RefinementLimit,
                     Error::TriangulationPanic => FailureKind::Panic,
                     Error::UnknownSurfaceType | Error::UnknownCurveType | Error::ClosedSurface
                     | Error::SelfIntersectingSurface | Error::ClosedCurve | Error::SelfIntersectingCurve => FailureKind::Unsupported,
@@ -739,7 +740,11 @@ fn refine_surface_mesh(
         (mask as u8, SPLITS[mask].iter().map(move |t| t.map(|i| nodes[i])))
     };
 
-    loop {
+    // Each pass scans even clean triangles. Bound both slow growth along a
+    // fixed edge and repeated scans of large meshes, independent of scheduling.
+    let mut visits_left = 4_000_000usize;
+    for _ in 0..32 {
+        visits_left = visits_left.checked_sub(triangles.len()).ok_or(Error::RefinementLimit)?;
         let eval_tri = |prev_mask: u8, tri: [usize; 3], ok_ro: &FastSet<(usize, usize)>, mut ok_rw: Option<&mut FastSet<(usize, usize)>>| -> Option<u8> {
             let [a, b, c] = tri;
             if [(a, b), (b, c), (c, a)].iter().any(|&(u, v)| {
@@ -749,9 +754,14 @@ fn refine_surface_mesh(
             if prev_mask == mask { return Some(mask); }
             let deviates = |ids: &[usize]| {
                 let w = 1.0 / ids.len() as f64;
-                let uv: DVec2 = ids.iter().map(|&i| DVec2::new(pts[i].0, pts[i].1) * w).sum();
+                let mut seeds = ids.iter().map(|&i| DVec2::new(pts[i].0, pts[i].1));
+                let uv: DVec2 = seeds.clone().map(|p| p * w).sum();
                 let center = ids.iter().map(|&i| surf_pos[i]).sum::<DVec3>() * w;
+                // On uneven knot spans the mean UV can be far from the 3D center's
+                // preimage. Retry the same distance test from the vertices before
+                // splitting: refinement cannot shorten a fixed boundary edge.
                 prepared.exceeds_tolerance(center, uv, tolerance)
+                    && (!prepared.is_spline() || seeds.all(|p| prepared.exceeds_tolerance(center, p, tolerance)))
             };
             for [x, y, z] in children {
                 if deviates(&[x, y, z]) { return None; }
@@ -811,7 +821,7 @@ fn refine_surface_mesh(
                 for tri in [[a, b, center], [b, c, center], [c, a, center]] { next.push(tri); next_clean.push(u8::MAX); }
             }
         }
-        if pts.len() + pending.len() > 1_000_000 { return Err(Error::InvalidGeometry("surface approximation did not converge")); }
+        if pts.len() + pending.len() > 1_000_000 { return Err(Error::RefinementLimit); }
         for (uv, pos) in pending {
             pts.push((uv.x, uv.y));
             surf_pos.push(pos);
@@ -820,6 +830,7 @@ fn refine_surface_mesh(
         *triangles = next;
         clean_mask = next_clean;
     }
+    Err(Error::RefinementLimit)
 }
 
 fn step_knot_vector(degree: i64, knots: &[ParameterValue], mults: &[i64]) -> Result<KnotVector, Error> {
@@ -1203,6 +1214,42 @@ fn resolve_crossing_edges(pts: &mut Vec<(f64, f64)>, edges: &mut Vec<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_edges_that_cannot_meet_tolerance_hit_refinement_limit() {
+        // No amount of interior subdivision can move these three chords
+        // onto the unit sphere. Their midpoints are about 0.29 inside it.
+        let mut verts: Vec<_> = [DVec3::x(), DVec3::y(), DVec3::z()].iter().map(|&pos| mesh::Vertex {
+            pos, norm: pos, color: DVec3::zeros(),
+        }).collect();
+        let prepared = Surface::new_sphere(DVec3::zeros(), 1.0).unwrap()
+            .prepare(&verts, &[(0, 1), (1, 2), (2, 0)], true, 0.0, false).unwrap();
+        let mut pts = prepared.lower_verts(&verts).unwrap();
+        let mut triangles = vec![[0, 1, 2]];
+        let result = refine_surface_mesh(&prepared, &mut pts, &mut verts, &mut triangles, DVec3::zeros(), 0.2);
+        assert_eq!(result, Err(Error::RefinementLimit));
+        assert!(verts.len() < 10_000);
+    }
+
+    #[test]
+    fn flat_spline_with_uneven_knots_needs_no_refinement() {
+        // The first 0.1% of the trimmed U interval covers 99% of its width.
+        let rows = [-10.0, 0.0, 0.99, 1.0].iter().map(|&x| {
+            vec![DVec4::new(x, 0.0, 0.0, 1.0), DVec4::new(x, 1.0, 0.0, 1.0)]
+        }).collect();
+        let surface = Surface::new_nurbs(NurbsSurface::new(true, true,
+            KnotVector::from_multiplicities(1, &[-1.0, 0.0, 0.001, 1.0], &[2, 1, 1, 2]),
+            KnotVector::from_multiplicities(1, &[0.0, 1.0], &[2, 2]), rows));
+        let mut verts: Vec<_> = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)].iter().map(|&(x, y)| mesh::Vertex {
+            pos: DVec3::new(x, y, 0.), norm: DVec3::z(), color: DVec3::zeros(),
+        }).collect();
+        let prepared = surface.prepare(&verts, &[], true, 0.0, false).unwrap();
+        let mut pts = prepared.lower_verts(&verts).unwrap();
+        let mut triangles = vec![[0, 1, 2], [2, 3, 0]];
+        refine_surface_mesh(&prepared, &mut pts, &mut verts, &mut triangles, DVec3::zeros(), 0.01).unwrap();
+        assert_eq!(triangles, [[0, 1, 2], [2, 3, 0]]);
+        assert_eq!(verts.len(), 4);
+    }
 
     #[test]
     fn retain_interior_samples_dedups_against_cancelled_and_periodic_points() {
