@@ -29,6 +29,8 @@ pub enum Error {
     CouldNotLower,
     #[error("Invalid geometry: {0}")]
     InvalidGeometry(&'static str),
+    #[error("Surface refinement exceeded the per-face work limit")]
+    RefinementLimit,
     #[error("Invalid STEP entity: {0}")]
     InvalidStepEntity(&'static str),
     #[error("Missing STEP field: {0}")]
