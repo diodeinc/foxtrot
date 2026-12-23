@@ -1062,31 +1062,59 @@ fn face_bound(
 }
 
 fn sample_edges(s: &StepFile, faces: &[Face], tolerance: f64) -> FastMap<usize, Vec<DVec3>> {
-    let mut ids: Vec<usize> = faces.iter()
+    let (mut ids, mut zero_length) = (Vec::new(), FastSet::default());
+    let loops = faces.iter()
         .filter_map(|f| match &s[*f] { Entity::AdvancedFace(f) => Some(&f.bounds[..]), Entity::FaceSurface(f) => Some(&f.bounds[..]), _ => None })
         .flatten()
         .filter_map(|b| match &s[*b] { Entity::FaceBound(b) => Some(b.bound), Entity::FaceOuterBound(b) => Some(b.bound), _ => None })
-        .filter_map(|l| if let Entity::EdgeLoop(e) = &s[l] { Some(&e.edge_list[..]) } else { None })
-        .flatten()
-        .filter_map(|e| s.entity(*e).map(|edge| edge.edge_element.0))
-        .collect();
+        .filter_map(|l| if let Entity::EdgeLoop(e) = &s[l] { Some(&e.edge_list[..]) } else { None });
+    for edge_list in loops {
+        let start = ids.len();
+        ids.extend(edge_list.iter().filter_map(|e| s.entity(*e).map(|edge| edge.edge_element.0)));
+        zero_length_arcs(s, &ids[start..], &mut zero_length);
+    }
     ids.sort_unstable();
     ids.dedup();
-    map_slice(&ids, |&id| edge_curve(s, EdgeCurve::new(id), tolerance).ok().map(|p| (id, p)))
-        .into_iter().flatten().collect()
+    map_slice(&ids, |&id| {
+        let mut points = edge_curve(s, EdgeCurve::new(id), tolerance).ok()?;
+        if zero_length.contains(&id) { points.truncate(1); }
+        Some((id, points))
+    }).into_iter().flatten().collect()
+}
+
+/// Find the arcs of one loop that start and end at the same point without
+/// going around.
+///
+/// Two vertices at one point leave it open whether the edge between them is
+/// empty or the full circle; writers produce both. A full turn would retrace
+/// any other arc the loop has on the same curve, so next to one it is empty.
+fn zero_length_arcs(s: &StepFile, ids: &[usize], zero_length: &mut FastSet<usize>) {
+    let arcs: Vec<_> = ids.iter().filter_map(|&id| {
+        let ec = s.entity(EdgeCurve::new(id))?;
+        let cid = curve_3d(s, ec.edge_geometry);
+        if ec.edge_start == ec.edge_end || !matches!(&s[cid], Entity::Circle(_) | Entity::Ellipse(_)) { return None; }
+        let coincident = vertex_point(s, ec.edge_start).ok()? == vertex_point(s, ec.edge_end).ok()?;
+        Some((id, cid, coincident))
+    }).collect();
+    for &(id, cid, coincident) in &arcs {
+        if coincident && arcs.iter().any(|&(_, other, closed)| other == cid && !closed) { zero_length.insert(id); }
+    }
+}
+
+fn curve_3d<'a>(s: &StepFile<'a>, mut cid: ap214::Curve<'a>) -> ap214::Curve<'a> {
+    loop {
+        match &s[cid] {
+            Entity::SurfaceCurve(sc) => cid = sc.curve_3d,
+            Entity::SeamCurve(sc) => cid = sc.curve_3d,
+            _ => return cid,
+        }
+    }
 }
 
 fn edge_curve(s: &StepFile, e: EdgeCurve, tolerance: f64) -> Result<Vec<DVec3>, Error> {
     let ec = s.entity(e).ok_or(Error::InvalidStepEntity("EdgeCurve"))?;
     let (u, v) = (vertex_point(s, ec.edge_start)?, vertex_point(s, ec.edge_end)?);
-    let mut cid = ec.edge_geometry;
-    loop {
-        match &s[cid] {
-            Entity::SurfaceCurve(sc) => cid = sc.curve_3d,
-            Entity::SeamCurve(sc) => cid = sc.curve_3d,
-            _ => break,
-        }
-    }
+    let cid = curve_3d(s, ec.edge_geometry);
     if let Entity::Line(line) = &s[cid] {
         let origin = cartesian_point(s, line.pnt)?;
         let vec = s.entity(line.dir).ok_or(Error::InvalidStepEntity("Vector"))?;
