@@ -282,3 +282,52 @@ fn overrides_beat_solid_and_shell_styles_and_predefined_colours_resolve() {
     let shell = add_entities(&shell, &color_style(450, 112, None, "DRAUGHTING_PRE_DEFINED_COLOUR('cyan')"));
     assert_eq!(colors(&tessellate(&shell)), faces([0, 255, 255, 255]));
 }
+
+#[test]
+fn assembly_placement_follows_representation_membership() {
+    // The cuboid spans (0, 0, 0) to (50.8, 25.4, 76.2) mm. Its placement #300
+    // is 10 mm up; the assembly's placement #301 is at x = 100 mm, turned a
+    // quarter turn about z.
+    let bounds = |child_items: &str, parent_items: &str, reps: &str, items: &str| {
+        let text = CUBOID.replace("#123=SHAPE_REPRESENTATION('Part 1',(#124),",
+            &format!("#123=SHAPE_REPRESENTATION('Part 1',({}),", child_items));
+        let mesh = tessellate(&add_entities(&text, &format!("
+            #300=AXIS2_PLACEMENT_3D('',#302,#131,#132);
+            #301=AXIS2_PLACEMENT_3D('',#303,#131,#304);
+            #302=CARTESIAN_POINT('',(0.,0.,0.01));
+            #303=CARTESIAN_POINT('',(0.1,0.,0.));
+            #304=DIRECTION('',(0.,1.,0.));
+            #310=PRODUCT_DEFINITION('','',#193,#192);
+            #311=PRODUCT_DEFINITION_SHAPE('','',#310);
+            #312=SHAPE_DEFINITION_REPRESENTATION(#311,#313);
+            #313=SHAPE_REPRESENTATION('',({}),#185);
+            #320=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#310,#191,$);
+            #321=PRODUCT_DEFINITION_SHAPE('','',#320);
+            #322=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#323,#321);
+            #323=(REPRESENTATION_RELATIONSHIP('','',{})
+            REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#324)
+            SHAPE_REPRESENTATION_RELATIONSHIP());
+            #324=ITEM_DEFINED_TRANSFORMATION('','',{});
+        ", parent_items, reps, items)));
+        let points = || mesh.submeshes.iter().flat_map(|s| &s.positions);
+        std::array::from_fn(|i| (
+            points().map(|p| p[i]).fold(f32::INFINITY, f32::min),
+            points().map(|p| p[i]).fold(f32::NEG_INFINITY, f32::max),
+        ))
+    };
+    let assert_placed = |b: [(f32, f32); 3], case: &str| {
+        let expected = [(74.6, 100.), (0., 50.8), (-10., 66.2)];
+        assert!(b.iter().zip(&expected).all(|(b, e)| (b.0 - e.0).abs() < 1e-3 && (b.1 - e.1).abs() < 1e-3),
+            "{}: {:?}", case, b);
+    };
+    for reps in ["#123,#313", "#313,#123"] {
+        for items in ["#300,#301", "#301,#300"] {
+            assert_placed(bounds("#124,#300", "#124,#301", reps, items), &format!("reps {} items {}", reps, items));
+        }
+    }
+    // Membership says nothing when both representations list both placements,
+    // so the written order holds.
+    let both = "#300,#301";
+    assert_placed(bounds(both, both, "#123,#313", "#300,#301"), "both listed, child first");
+    assert_placed(bounds(both, both, "#313,#123", "#301,#300"), "both listed, parent first");
+}
