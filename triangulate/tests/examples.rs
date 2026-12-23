@@ -331,3 +331,91 @@ fn assembly_placement_follows_representation_membership() {
     assert_placed(bounds(both, both, "#123,#313", "#300,#301"), "both listed, child first");
     assert_placed(bounds(both, both, "#313,#123", "#301,#300"), "both listed, parent first");
 }
+
+/// Tessellate one face of an open shell. `#1` is the unit circle at the
+/// origin, `#2` the unit circle at z = 2, and `#3` the face's surface.
+fn face_mesh(surface: &str, entities: &str) -> triangulate::mesh::Mesh {
+    let text = format!("ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CIRCLE('',#10,1.);
+#2=CIRCLE('',#11,1.);
+#3={surface}
+#10=AXIS2_PLACEMENT_3D('',#12,#14,#15);
+#11=AXIS2_PLACEMENT_3D('',#13,#14,#15);
+#12=CARTESIAN_POINT('',(0.,0.,0.));
+#13=CARTESIAN_POINT('',(0.,0.,2.));
+#14=DIRECTION('',(0.,0.,1.));
+#15=DIRECTION('',(1.,0.,0.));
+#16=VECTOR('',#14,1.);
+#17=VECTOR('',#15,1.);
+#20=CARTESIAN_POINT('',(1.,0.,0.));
+#21=CARTESIAN_POINT('',(-1.,0.,0.));
+#22=CARTESIAN_POINT('',(1.,0.,2.));
+#30=VERTEX_POINT('',#20);
+#31=VERTEX_POINT('',#20);
+#32=VERTEX_POINT('',#21);
+#33=VERTEX_POINT('',#22);
+#34=VERTEX_POINT('',#22);
+{entities}
+#90=FACE_BOUND('',#80,.T.);
+#91=ADVANCED_FACE('',(#90),#3,.T.);
+#92=OPEN_SHELL('',(#91));
+#93=SHELL_BASED_SURFACE_MODEL('',(#92));
+ENDSEC;
+END-ISO-10303-21;
+");
+    let flat = StepFile::strip_flatten(text.as_bytes()).unwrap();
+    let (mesh, stats) = triangulate(&StepFile::parse(&flat).unwrap());
+    assert_eq!(stats.num_faces, 1);
+    assert!(stats.is_complete(), "{:?}", stats.failures);
+    mesh
+}
+
+fn area(mesh: &triangulate::mesh::Mesh) -> f64 {
+    mesh.triangles.iter().map(|t| {
+        let [a, b, c] = [t.verts.x, t.verts.y, t.verts.z].map(|i| mesh.verts[i as usize].pos);
+        (b - a).cross(&(c - a)).norm() / 2.0
+    }).sum()
+}
+
+#[test]
+fn arc_between_coincident_vertices_is_empty_beside_an_arc_of_the_same_circle() {
+    // A half disc: the arc from (1,0) to (-1,0), the diameter back, and an
+    // arc on the same circle between two vertices at (1,0).
+    let mesh = face_mesh("PLANE('',#10);", "
+#40=EDGE_CURVE('',#30,#32,#1,.T.);
+#41=LINE('',#21,#17);
+#42=EDGE_CURVE('',#32,#31,#41,.T.);
+#43=EDGE_CURVE('',#31,#30,#1,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=ORIENTED_EDGE('',*,*,#43,.T.);
+#80=EDGE_LOOP('',(#50,#51,#52));");
+    let half = std::f64::consts::PI / 2.0;
+    assert!((area(&mesh) - half).abs() < 0.05 * half, "area {}", area(&mesh));
+    assert!(mesh.verts.iter().all(|v| v.pos.y > -1e-9));
+}
+
+#[test]
+fn arc_between_coincident_vertices_is_a_full_circle_otherwise() {
+    // The side of a cylinder, cut along a seam. Each rim has two vertices at
+    // one point, and the loop has other edges but none on the same circle.
+    let mesh = face_mesh("CYLINDRICAL_SURFACE('',#10,1.);", "
+#40=EDGE_CURVE('',#30,#31,#1,.T.);
+#41=LINE('',#20,#16);
+#42=EDGE_CURVE('',#31,#34,#41,.T.);
+#43=EDGE_CURVE('',#33,#34,#2,.T.);
+#44=EDGE_CURVE('',#30,#33,#41,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=ORIENTED_EDGE('',*,*,#43,.F.);
+#53=ORIENTED_EDGE('',*,*,#44,.F.);
+#80=EDGE_LOOP('',(#50,#51,#52,#53));");
+    let side = 4.0 * std::f64::consts::PI;
+    assert!((area(&mesh) - side).abs() < 0.05 * side, "area {}", area(&mesh));
+}
