@@ -181,7 +181,7 @@ impl<'a> StepIndex<'a> {
         for cdsr in cdsrs {
             let Some(&occ) = occ_defs.get(&cdsr.represented_product_relation) else { continue };
             let Some(rel) = entity_components(&s.0[cdsr.representation_relation.0]).iter().find_map(RepresentationRelationshipWithTransformation_::try_from_entity) else { continue };
-            let Ok(mat) = item_defined_transformation(s, rel.transformation_operator.cast()) else { continue };
+            let Ok(mat) = item_defined_transformation(s, rel.transformation_operator.cast(), rel.rep_1, rel.rep_2) else { continue };
             let (p_reps, c_reps) = (product_reps.get(&occ.relating_product_definition).map_or(&[][..], Vec::as_slice), product_reps.get(&occ.related_product_definition).map_or(&[][..], Vec::as_slice));
             let oriented = if c_reps.contains(&rel.rep_1) && p_reps.contains(&rel.rep_2) { Some((rel.rep_2, rel.rep_1, mat)) }
                 else if p_reps.contains(&rel.rep_1) && c_reps.contains(&rel.rep_2) { mat.try_inverse().map(|inv| (rel.rep_1, rel.rep_2, inv)) }
@@ -367,9 +367,18 @@ fn presentation_style(s: &StepFile, p: PresentationStyleAssignment) -> Option<(D
     })
 }
 
-fn item_defined_transformation(s: &StepFile, t: Id<ItemDefinedTransformation_>) -> Result<DMat4, Error> {
+/// Maps `rep_1` coordinates to `rep_2` coordinates.
+///
+/// `transform_item_1` should belong to `rep_1` and `transform_item_2` to
+/// `rep_2`, but some writers swap them. Like OCCT, trust the representations'
+/// item lists when both say the items are swapped.
+fn item_defined_transformation(s: &StepFile, t: Id<ItemDefinedTransformation_>, rep_1: Representation, rep_2: Representation) -> Result<DMat4, Error> {
     let i = s.entity(t).ok_or(Error::InvalidStepEntity("ItemDefinedTransformation"))?;
-    let ((l1, a1, r1), (l2, a2, r2)) = (axis2_placement_3d(s, i.transform_item_1.cast())?, axis2_placement_3d(s, i.transform_item_2.cast())?);
+    let (mut item_1, mut item_2) = (i.transform_item_1, i.transform_item_2);
+    let has = |rep, item: RepresentationItem| rep_items(s, rep).is_some_and(|(items, _)| items.iter().any(|i| i.0 == item.0));
+    let in_order = has(rep_1, item_1) && has(rep_2, item_2);
+    if !in_order && has(rep_1, item_2) && has(rep_2, item_1) { std::mem::swap(&mut item_1, &mut item_2); }
+    let ((l1, a1, r1), (l2, a2, r2)) = (axis2_placement_3d(s, item_1.cast())?, axis2_placement_3d(s, item_2.cast())?);
     let t1 = Surface::make_affine_transform(a1, r1, a1.cross(&r1), l1);
     let t2 = Surface::make_affine_transform(a2, r2, a2.cross(&r2), l2);
     Ok(t2 * t1.try_inverse().ok_or(Error::SingularTransform("item-defined transformation"))?)
