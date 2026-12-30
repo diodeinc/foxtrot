@@ -419,3 +419,88 @@ fn arc_between_coincident_vertices_is_a_full_circle_otherwise() {
     let side = 4.0 * std::f64::consts::PI;
     assert!((area(&mesh) - side).abs() < 0.05 * side, "area {}", area(&mesh));
 }
+
+/// Check a face's area, and that its normals and triangle winding follow
+/// `normal`, given as a function of position.
+fn assert_face(name: &str, mesh: &triangulate::mesh::Mesh, expected: f64, normal: impl Fn([f64; 3]) -> [f64; 3]) {
+    assert!((area(mesh) - expected).abs() < 0.05 * expected, "{}: area {}", name, area(mesh));
+    for t in &mesh.triangles {
+        let [a, b, c] = [t.verts.x, t.verts.y, t.verts.z].map(|i| &mesh.verts[i as usize]);
+        let center = (a.pos + b.pos + c.pos) / 3.0;
+        let n = normal([center.x, center.y, center.z]);
+        let dot = |v: [f64; 3]| (0..3).map(|i| v[i] * n[i]).sum::<f64>();
+        let face = (b.pos - a.pos).cross(&(c.pos - a.pos)).normalize();
+        assert!(dot([face.x, face.y, face.z]) > 0.9, "{}: triangle at {:?} faces {:?}", name, center, face);
+        // The apex of a cone has no normal of its own.
+        for v in [a, b, c].iter().filter(|v| v.pos.xy().norm() > 1e-6) {
+            assert!(dot([v.norm.x, v.norm.y, v.norm.z]) > 0.8, "{}: normal {:?} at {:?}", name, v.norm, v.pos);
+        }
+    }
+}
+
+#[test]
+fn line_swept_surfaces_tessellate() {
+    use std::f64::consts::PI;
+    let side = "
+#18=AXIS1_PLACEMENT('',#12,#14);
+#41=LINE('',#20,#16);
+#40=EDGE_CURVE('',#30,#30,#1,.T.);
+#42=EDGE_CURVE('',#30,#33,#41,.T.);
+#43=EDGE_CURVE('',#33,#33,#2,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=ORIENTED_EDGE('',*,*,#43,.F.);
+#53=ORIENTED_EDGE('',*,*,#42,.F.);
+#80=EDGE_LOOP('',(#50,#51,#52,#53));";
+    let mesh = face_mesh("SURFACE_OF_REVOLUTION('',#41,#18);", side);
+    assert_face("cylinder", &mesh, 4.0 * PI, |[x, y, _]| [x, y, 0.0]);
+
+    let mesh = face_mesh("SURFACE_OF_REVOLUTION('',#41,#18);", "
+#18=AXIS1_PLACEMENT('',#12,#14);
+#19=DIRECTION('',(-1.,0.,2.));
+#23=VECTOR('',#19,1.);
+#35=VERTEX_POINT('',#13);
+#41=LINE('',#20,#23);
+#40=EDGE_CURVE('',#30,#30,#1,.T.);
+#42=EDGE_CURVE('',#30,#35,#41,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=ORIENTED_EDGE('',*,*,#42,.F.);
+#80=EDGE_LOOP('',(#50,#51,#52));");
+    let s = 5.0_f64.sqrt();
+    assert_face("cone", &mesh, PI * s, |[x, y, _]| {
+        let r = x.hypot(y);
+        [2.0 * x / (r * s), 2.0 * y / (r * s), 1.0 / s]
+    });
+
+    // A line along x sweeps the plane z = 0 from both sides of the axis. Its
+    // origin picks the side, and so which way the disc faces.
+    for (origin, z) in [("#20", -1.0), ("#12", -1.0), ("#21", 1.0)] {
+        let mesh = face_mesh("SURFACE_OF_REVOLUTION('',#41,#18);", &format!("
+#18=AXIS1_PLACEMENT('',#12,#14);
+#41=LINE('',{},#17);
+#40=EDGE_CURVE('',#30,#30,#1,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#80=EDGE_LOOP('',(#50));", origin));
+        assert_face("disc", &mesh, PI, |_| [0.0, 0.0, z]);
+    }
+
+    // Swept along x, a line along z makes a plane that faces z cross x = y.
+    let mesh = face_mesh("SURFACE_OF_LINEAR_EXTRUSION('',#41,#17);", "
+#23=CARTESIAN_POINT('',(-1.,0.,2.));
+#35=VERTEX_POINT('',#23);
+#41=LINE('',#20,#16);
+#42=LINE('',#21,#16);
+#43=LINE('',#20,#17);
+#44=LINE('',#22,#17);
+#45=EDGE_CURVE('',#32,#35,#42,.T.);
+#46=EDGE_CURVE('',#35,#33,#44,.T.);
+#47=EDGE_CURVE('',#30,#33,#41,.T.);
+#48=EDGE_CURVE('',#32,#30,#43,.T.);
+#50=ORIENTED_EDGE('',*,*,#45,.T.);
+#51=ORIENTED_EDGE('',*,*,#46,.T.);
+#52=ORIENTED_EDGE('',*,*,#47,.F.);
+#53=ORIENTED_EDGE('',*,*,#48,.F.);
+#80=EDGE_LOOP('',(#50,#51,#52,#53));");
+    assert_face("extrusion", &mesh, 4.0, |_| [0.0, 1.0, 0.0]);
+}

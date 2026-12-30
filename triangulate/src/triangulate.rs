@@ -396,6 +396,17 @@ fn direction(s: &StepFile, a: Direction) -> Result<DVec3, Error> {
     Ok(DVec3::new(d.direction_ratios[0], d.direction_ratios[1], d.direction_ratios[2]))
 }
 
+/// A line's origin and its direction, scaled so the largest component is 1.
+fn line_origin_dir(s: &StepFile, line: &Line_) -> Result<(DVec3, DVec3), Error> {
+    let vec = s.entity(line.dir).ok_or(Error::InvalidStepEntity("Vector"))?;
+    let d = direction(s, vec.orientation)?;
+    let sc = d.amax();
+    if !(sc > 0.0 && sc.is_finite() && vec.magnitude.0 > 0.0 && vec.magnitude.0.is_finite()) {
+        return Err(Error::InvalidGeometry("line vector must be finite and nonzero"));
+    }
+    Ok((cartesian_point(s, line.pnt)?, d / sc))
+}
+
 fn axis2_placement_3d(s: &StepFile, t: Id<Axis2Placement3d_>) -> Result<(DVec3, DVec3, DVec3), Error> {
     let a = s.entity(t).ok_or(Error::InvalidStepEntity("Axis2Placement3d"))?;
     let loc = cartesian_point(s, a.location)?;
@@ -956,6 +967,9 @@ fn get_surface(s: &StepFile, surf: ap214::Surface, boundary: &[mesh::Vertex]) ->
             let vec = direction(s, v.orientation)?.normalize() * v.magnitude.0;
             let denom = vec.norm_squared();
             if denom == 0.0 { return Err(Error::InvalidGeometry("zero extrusion vector")); }
+            if let Entity::Line(line) = &s[e.swept_curve] {
+                return Surface::new_plane(line_origin_dir(s, line)?.1.cross(&vec));
+            }
             let (open, knots, ctrl) = homogeneous_curve(s, e.swept_curve)?;
             let mut range = (f64::INFINITY, f64::NEG_INFINITY);
             for h in &ctrl {
@@ -971,8 +985,26 @@ fn get_surface(s: &StepFile, surf: ap214::Surface, boundary: &[mesh::Vertex]) ->
         }
         Entity::SurfaceOfRevolution(r) => {
             let pl = s.entity(r.axis_position).ok_or(Error::InvalidStepEntity("Axis1Placement"))?;
-            let (open, knots, ctrl) = homogeneous_curve(s, r.swept_curve)?;
-            revolution_surface(open, knots, ctrl, cartesian_point(s, pl.location)?, direction(s, pl.axis.ok_or(Error::MissingStepField("Axis1Placement.axis"))?)?)
+            let (origin, axis) = (cartesian_point(s, pl.location)?, direction(s, pl.axis.ok_or(Error::MissingStepField("Axis1Placement.axis"))?)?);
+            let (open, knots, ctrl) = if let Entity::Line(line) = &s[r.swept_curve] {
+                let (p, dir) = line_origin_dir(s, line)?;
+                let up = axis.normalize();
+                let rise = dir.dot(&up);
+                // A line perpendicular to the axis sweeps a plane twice, once from each side of
+                // the axis and with opposite normals. Take the side that has the line's origin.
+                if rise.abs() < 1e-6 {
+                    return Surface::new_plane(if (p - origin).dot(&dir) < -1e-7 { axis } else { -axis });
+                }
+                // Any other line meets each height along the axis once.
+                let ts = boundary.iter().map(|b| (b.pos - p).dot(&up) / rise);
+                let (t0, t1) = (ts.clone().fold(f64::INFINITY, f64::min), ts.fold(f64::NEG_INFINITY, f64::max));
+                if !(t0 < t1) { return Err(Error::InvalidGeometry("revolution has empty parameter range")); }
+                let ctrl = [t0, t1].iter().map(|&t| (p + dir * t).push(1.0)).collect();
+                (true, KnotVector::from_multiplicities(1, &[t0, t1], &[2, 2]), ctrl)
+            } else {
+                homogeneous_curve(s, r.swept_curve)?
+            };
+            revolution_surface(open, knots, ctrl, origin, axis)
         }
         Entity::BSplineSurfaceWithKnots(b) => build_nurbs_surface(s, b, None),
         Entity::ComplexEntity(v) if v.len() == 2 => {
@@ -1116,15 +1148,8 @@ fn edge_curve(s: &StepFile, e: EdgeCurve, tolerance: f64) -> Result<Vec<DVec3>, 
     let (u, v) = (vertex_point(s, ec.edge_start)?, vertex_point(s, ec.edge_end)?);
     let cid = curve_3d(s, ec.edge_geometry);
     if let Entity::Line(line) = &s[cid] {
-        let origin = cartesian_point(s, line.pnt)?;
-        let vec = s.entity(line.dir).ok_or(Error::InvalidStepEntity("Vector"))?;
-        let d = direction(s, vec.orientation)?;
-        let sc = d.amax();
-        if !(sc > 0.0 && sc.is_finite() && vec.magnitude.0 > 0.0 && vec.magnitude.0.is_finite()) {
-            return Err(Error::InvalidGeometry("line vector must be finite and nonzero"));
-        }
+        let (origin, dir) = line_origin_dir(s, line)?;
         if ec.edge_start == ec.edge_end || u == v { return Ok(vec![u]); }
-        let dir = d / sc;
         let d2 = dir.norm_squared();
         let (pu, pv) = (origin + dir * ((u - origin).dot(&dir) / d2), origin + dir * ((v - origin).dot(&dir) / d2));
         let close = |a: DVec3, b: DVec3| (a - b).norm() <= 1e-12 * a.norm().max(b.norm()).max(1.0);
